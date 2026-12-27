@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="hi-Latn"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Multi-timeframe signal scanner</title>
+<style>
+:root{color-scheme:light;--bg:#eef2f5;--fg:#13222e;--line:#c5d0d9;--buy:#08785a;--sell:#b3263e}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101a23;--fg:#e4edf3;--line:#314352;--buy:#4fd1a5;--sell:#ff7d8f}}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif}
+input,button{font:inherit;padding:7px 10px}
+.wrap{overflow-x:auto}table{border-collapse:collapse;width:100%;min-width:760px}
+th,td{border-bottom:1px solid var(--line);padding:9px 8px;text-align:left;vertical-align:top}
+.b{color:var(--buy);font-weight:700}.s{color:var(--sell);font-weight:700}small{display:block;opacity:.75}
+</style></head><body>
+<h2>Signal scanner</h2>
+<p><input id="sym" value="XAUUSD" list="pairs" aria-label="Pair"><datalist id="pairs"><option value="BTCUSD"><option value="XAUUSD"><option value="EURUSD"><option value="GBPUSD"><option value="USOIL"><option value="US500"><option value="USDJPY"><option value="AUDCAD"><option value="AUDUSD"></datalist> <input id="key" type="password" placeholder="Twelve Data key (forex)" aria-label="Twelve Data API key"> <button id="go">Scan karein</button> <span id="st"></span></p>
+<div class="wrap"><table><thead><tr><th>TF</th><th>Result</th><th>Trend</th><th>189 SMMA</th><th>1163 / 2330</th><th>55 / 188</th><th>Williams %R (14)</th></tr></thead><tbody id="out"></tbody></table></div>
+<p>Result = 5 steps ka vote. +3 ya zyada: BUY, −3 ya kam: SELL, baaki WAIT. Sirf band ho chuki candles li jaati hain. Data: Binance (crypto spot; XAUUSD/XAGUSD ke liye USDT futures contract, Jan 2026 se), aapke broker ke price se thoda alag ho sakta hai. Forex: Twelve Data (har 15 minute me update). USOIL = WTI futures contract, US500 = SPY contract (price US500 ka lagbhag 1/10). Ye financial advice nahi hai.</p>
+<script>
+const TF=['1m','5m','15m','1h','4h','1d'],N=12000,$=id=>document.getElementById(id);
+async function get(path){
+  if(/symbol=(XAU|XAG|CL|SPY)/.test(path))try{return await fetch('https://fapi.binance.com'+path.replace('/api/v3/','/fapi/v1/'))}catch(e){throw Error('Gold/silver data server se connection nahi hua. File Chrome me kholein ya doosra network try karein')}
+  for(const h of ['https://data-api.binance.vision','https://api.binance.com','https://api1.binance.com']){
+    try{return await fetch(h+path)}catch(e){}
+  }
+  throw Error('Binance se connection nahi hua. File ko chat preview me nahi, download karke Chrome me kholein, ya doosra network try karein');
+}
+const FX=['EURUSD','GBPUSD','USDJPY','AUDCAD','AUDUSD'];
+const IV={'1m':['1min',1],'5m':['5min',5],'15m':['15min',15],'1h':['1h',60],'4h':['4h',240],'1d':['1day',1440]};
+async function loadFx(sym,tf){
+  const key=$('key').value.trim();
+  if(!key)throw Error('Forex ke liye Twelve Data ki free API key upar daalein');
+  const [iv,min]=IV[tf],pair=sym.slice(0,3)+'/'+sym.slice(3);
+  const j=await(await fetch(`https://api.twelvedata.com/time_series?symbol=${pair}&interval=${iv}&outputsize=5000&order=ASC&timezone=UTC&apikey=${encodeURIComponent(key)}`)).json();
+  if(!j.values)throw Error(j.message||'Forex data nahi mila');
+  return j.values.filter(v=>Date.parse(v.datetime.replace(' ','T')+'Z')+min*60000<=Date.now()).map(v=>({h:+v.high,l:+v.low,c:+v.close}));
+}
+async function load(sym,tf){
+  if(FX.includes(sym))return loadFx(sym,tf);
+  sym={USOIL:'CLUSDT',US500:'SPYUSDT'}[sym]||sym.replace(/USD$/,'USDT');
+  let all=[],end='';
+  while(all.length<N){
+    const r=await get(`/api/v3/klines?symbol=${sym}&interval=${tf}&limit=1000${end}`);
+    if(!r.ok)throw Error('Pair ya data nahi mila ('+r.status+')');
+    const k=await r.json();
+    all=k.concat(all);
+    if(k.length<1000)break;
+    end='&endTime='+(k[0][0]-1);
+  }
+  return all.filter(k=>k[6]<Date.now()).map(k=>({h:+k[2],l:+k[3],c:+k[4]}));
+}
+function smma(a,p){
+  const o=Array(a.length).fill(null);if(a.length<p)return o;
+  let v=a.slice(0,p).reduce((x,y)=>x+y,0)/p;o[p-1]=v;
+  for(let i=p;i<a.length;i++)o[i]=v=(v*(p-1)+a[i])/p;
+  return o;
+}
+function cross(c,f,s){
+  const F=smma(c,f),S=smma(c,s),n=c.length-1;
+  if(S[n]===null)return{v:0,t:'Data kam hai'};
+  const up=F[n]>S[n];let i=n;
+  while(i>0&&S[i-1]!==null&&(F[i-1]>S[i-1])===up)i--;
+  const ago=S[i-1]!=null?`cross ${n-i} candle pehle`:'data me koi cross nahi';
+  return{v:up?1:-1,t:up?'Buy':'Sell',n:ago+(c.length<s*4?', warm-up kam':'')};
+}
+function wr(d){
+  let low=false,high=false,sig={v:0,t:'Koi signal nahi'},prev=null;
+  for(let i=13;i<d.length;i++){
+    const w=d.slice(i-13,i+1),H=Math.max(...w.map(x=>x.h)),L=Math.min(...w.map(x=>x.l));
+    const r=H===L?-50:-100*(H-d[i].c)/(H-L);
+    if(r<=-95){low=true;high=false}
+    if(r>=-1){high=true;low=false}
+    if(low&&prev<=-80&&r>-80){sig={v:1,t:'Buy',i};low=false}
+    if(high&&prev>=-15&&r<-15){sig={v:-1,t:'Sell',i};high=false}
+    prev=r;
+  }
+  sig.n=`abhi ${prev.toFixed(1)}`+(sig.i?`, signal ${d.length-1-sig.i} candle pehle`:'');
+  return sig;
+}
+function analyse(d){
+  const c=d.map(x=>x.c),n=c.length-1,m=smma(c,189);
+  if(n<230)throw Error('Data kam hai');
+  let atr=0;
+  for(let i=n-13;i<=n;i++)atr+=Math.max(d[i].h-d[i].l,Math.abs(d[i].h-c[i-1]),Math.abs(d[i].l-c[i-1]))/14;
+  const slope=m[n]-m[n-20],flat=Math.abs(slope)<atr*.1,above=c[n]>m[n];
+  const trend=!flat&&above&&slope>0?{v:1,t:'Upar'}:!flat&&!above&&slope<0?{v:-1,t:'Neeche'}:{v:0,t:'Sideways'};
+  let sup=false,res=false;
+  for(let i=n-4;i<=n;i++){
+    if(above&&c[i]>m[i]&&d[i].l<=m[i]+atr*.2)sup=true;
+    if(!above&&c[i]<m[i]&&d[i].h>=m[i]-atr*.2)res=true;
+  }
+  const pos={v:above?1:-1,t:above?'Upar':'Neeche',n:(sup?'support le raha hai':res?'resistance mil raha hai':'abhi test nahi')+`, SMMA ${m[n].toPrecision(6)}`};
+  const x=[trend,pos,cross(c,1163,2330),cross(c,55,188),wr(d)];
+  const score=x.reduce((a,b)=>a+b.v,0);
+  return{x,score,price:c[n]};
+}
+const cell=o=>`<td><span class="${o.v>0?'b':o.v<0?'s':''}">${o.t}</span><small>${o.n||''}</small></td>`;
+let busy=false;
+async function scan(){
+  if(busy)return;busy=true;
+  const sym=$('sym').value.trim().toUpperCase().replace(/[^A-Z0-9]/g,'');
+  const rows=[];$('st').textContent='Data aa raha hai...';
+  for(const tf of TF){
+    try{
+      const a=analyse(await load(sym,tf)),r=a.score>=3?{v:1,t:'BUY'}:a.score<=-3?{v:-1,t:'SELL'}:{v:0,t:'WAIT'};
+      r.n=`score ${a.score}, close ${a.price}`;
+      rows.push(`<tr><th>${tf}</th>${cell(r)}${a.x.map(cell).join('')}</tr>`);
+    }catch(e){rows.push(`<tr><th>${tf}</th><td colspan="6">${e.message}. Phir dobara scan karein.</td></tr>`)}
+    $('out').innerHTML=rows.join('');
+  }
+  $('st').textContent=sym+' update: '+new Date().toLocaleTimeString();busy=false;
+}
+$('go').onclick=scan;scan();let last=Date.now();
+setInterval(()=>{const gap=FX.includes($('sym').value.trim().toUpperCase())?900000:60000;if(Date.now()-last>=gap-1000){last=Date.now();scan()}},60000);
+</script></body></html>
